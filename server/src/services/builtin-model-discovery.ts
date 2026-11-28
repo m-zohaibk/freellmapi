@@ -58,11 +58,38 @@ export const BUILTIN_DISCOVERY_PLATFORMS: readonly Platform[] = ['longcat', 'sil
  *  to models that cost money. */
 export type BuiltinDiscoveryMode = 'auto' | 'manual' | 'off';
 
+/** ── Live discovery (freellmapi-live fork) ────────────────────────────────
+ * Upstream, the signed catalog gives free installs a monthly snapshot, so a
+ * model a provider launches today can take ~30 days to appear locally.
+ * Live discovery removes that wait for the operator's OWN providers: it asks
+ * each provider's own /models endpoint, with the operator's own key, what it
+ * serves right now, and registers anything new as source='discovered' rows.
+ * The signed catalog stays authoritative — registration is INSERT-only,
+ * catalog and user rows always win a collision, tombstones are honored, and
+ * the free-pattern filter (CUSTOM_MODEL_SYNC_FREE_PATTERNS) still applies.
+ * Set LIVE_MODEL_DISCOVERY=off to restore exact upstream behavior. */
+export function liveDiscoveryEnabled(): boolean {
+  const raw = process.env.LIVE_MODEL_DISCOVERY?.trim().toLowerCase();
+  if (raw === 'off' || raw === '0' || raw === 'false' || raw === 'disabled') return false;
+  return true;
+}
+
+/** Poll cadence for live discovery (LIVE_DISCOVERY_INTERVAL_MS, default 1h). */
+export function liveDiscoveryIntervalMs(): number {
+  const raw = Number(process.env.LIVE_DISCOVERY_INTERVAL_MS);
+  if (Number.isFinite(raw) && raw > 0) return raw;
+  return 60 * 60 * 1000;
+}
+
 export function builtinDiscoveryMode(): BuiltinDiscoveryMode {
   const raw = process.env.BUILTIN_MODEL_DISCOVERY?.trim().toLowerCase();
   if (raw === 'auto' || raw === 'off') return raw;
   if (raw === '0' || raw === 'false' || raw === 'disabled') return 'off';
-  return 'manual';
+  if (raw === 'manual') return 'manual';
+  // Fork default: with live discovery on, an unset BUILTIN_MODEL_DISCOVERY
+  // means 'auto' (upstream's default is 'manual'). Set
+  // BUILTIN_MODEL_DISCOVERY=manual to restore the upstream default.
+  return liveDiscoveryEnabled() ? 'auto' : 'manual';
 }
 
 export type IneligibleReason = 'disabled' | 'not_allowlisted' | 'not_openai_compatible' | 'catalog_managed';
@@ -75,8 +102,42 @@ export interface DiscoveryEligibility {
 }
 
 /** Whether `platform` may fill its model list from its own /models. */
+/** OpenAI-compatible discovery shims for built-in platforms whose registered
+ *  adapter is a native (non-OpenAI-compat) provider, but who publish an
+ *  OpenAI-compatible /models endpoint. Discovery-only: chat traffic keeps
+ *  using the native adapter; the shim is only asked what models exist.
+ *  (Cloudflare is intentionally absent: its /models URL embeds the account
+ *  id, which lives inside the stored key, so one static shim cannot work.) */
+const LIVE_COMPAT_SHIMS: Readonly<Record<string, { name: string; baseUrl: string }>> = {
+  google: { name: 'Google AI Studio (OpenAI-compatible)', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai' },
+  cohere: { name: 'Cohere (compatibility API)', baseUrl: 'https://api.cohere.ai/compatibility/v1' },
+};
+
+/** The provider to interrogate for `platform` under live discovery: the
+ *  registered OpenAI-compat adapter, or a discovery shim for google/cohere. */
+export function liveDiscoveryProvider(platform: string): OpenAICompatProvider | undefined {
+  const provider = getProvider(platform as Platform);
+  if (provider instanceof OpenAICompatProvider) return provider;
+  const shim = LIVE_COMPAT_SHIMS[platform];
+  if (shim) {
+    return new OpenAICompatProvider({ platform: platform as Platform, name: shim.name, baseUrl: shim.baseUrl });
+  }
+  return undefined;
+}
+
 export function builtinDiscoveryEligibility(db: Db, platform: string): DiscoveryEligibility {
   if (builtinDiscoveryMode() === 'off') return { eligible: false, reason: 'disabled' };
+  if (liveDiscoveryEnabled()) {
+    // Fork: any platform the operator holds a key for may be asked directly
+    // what it serves. The upstream allowlist + catalog-managed gates exist
+    // to keep free installs from seeing catalog-gated models early; live
+    // discovery only ever surfaces models the provider itself serves to
+    // this operator's own key, and registration stays INSERT-only, so the
+    // catalog still wins every collision.
+    const provider = liveDiscoveryProvider(platform);
+    if (!provider) return { eligible: false, reason: 'not_openai_compatible' };
+    return { eligible: true, provider };
+  }
   if (!(BUILTIN_DISCOVERY_PLATFORMS as readonly string[]).includes(platform)) {
     return { eligible: false, reason: 'not_allowlisted' };
   }
@@ -283,7 +344,7 @@ export async function runBuiltinModelDiscovery(db: Db, only?: string): Promise<B
   };
   if (builtinDiscoveryMode() !== 'auto') return result;
 
-  const platforms = only ? [only] : [...BUILTIN_DISCOVERY_PLATFORMS];
+  const platforms = only ? [only] : liveDiscoveryPlatforms(db);
   for (const platform of platforms) {
     const eligibility = builtinDiscoveryEligibility(db, platform);
     if (!eligibility.eligible || !eligibility.provider) continue;
@@ -359,10 +420,31 @@ export function resetBuiltinDiscoveryThrottle(): void {
   lastEventRunMs.clear();
 }
 
+/** Platforms a full discovery pass covers. Upstream: the allowlist. Under
+ *  live discovery: every platform the operator holds a usable key for, plus
+ *  the allowlist — discovery follows the operator's own keys. */
+export function liveDiscoveryPlatforms(db: Db): string[] {
+  if (!liveDiscoveryEnabled()) return [...BUILTIN_DISCOVERY_PLATFORMS];
+  const rows = db.prepare(
+    `SELECT DISTINCT platform FROM api_keys WHERE enabled = 1 AND status != 'invalid'`,
+  ).all() as Array<{ platform: string }>;
+  return [...new Set<string>([...BUILTIN_DISCOVERY_PLATFORMS, ...rows.map(r => r.platform)])];
+}
+
 /** Run the pass on the custom-model sync cadence (CUSTOM_MODEL_SYNC_INTERVAL_MS,
- *  daily by default; 0 disables both). */
+ *  daily by default; 0 disables both). Under live discovery (fork default):
+ *  a first pass ~30s after boot, then every LIVE_DISCOVERY_INTERVAL_MS
+ *  (default 1h), so new provider models land the same hour, not next month. */
 export function startBuiltinModelDiscovery(db: Db, scheduler: Scheduler): (() => void) | null {
+  if (builtinDiscoveryMode() !== 'auto') return null;
+  if (liveDiscoveryEnabled()) {
+    const intervalMs = liveDiscoveryIntervalMs();
+    const cancelBoot = scheduler.after(30 * 1000, () => { void runBuiltinModelDiscovery(db); });
+    const cancelInterval = scheduler.every(intervalMs, () => { void runBuiltinModelDiscovery(db); }, { name: 'builtin-model-discovery' });
+    console.log(`[builtin-model-discovery] live discovery on: asking providers for their model lists at boot and every ${Math.round(intervalMs / 60000)}m`);
+    return () => { cancelBoot(); cancelInterval(); };
+  }
   const intervalMs = customModelSyncIntervalMs();
-  if (intervalMs <= 0 || builtinDiscoveryMode() !== 'auto') return null;
+  if (intervalMs <= 0) return null;
   return scheduler.every(intervalMs, () => { void runBuiltinModelDiscovery(db); }, { name: 'builtin-model-discovery' });
 }
