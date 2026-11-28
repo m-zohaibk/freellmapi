@@ -60,6 +60,8 @@ describe('built-in provider model discovery routes (#1348)', () => {
     // The key-save trigger is exercised in its own test; keep the others to
     // the dashboard action so a background pass cannot race them.
     process.env.BUILTIN_MODEL_DISCOVERY = 'manual';
+    // Fork note: these cases assert upstream gating; pin live discovery off.
+    process.env.LIVE_MODEL_DISCOVERY = 'off';
     initDb(':memory:');
     getDb().prepare("DELETE FROM settings WHERE key = 'active_profile_id'").run();
     resetBuiltinDiscoveryThrottle();
@@ -69,6 +71,7 @@ describe('built-in provider model discovery routes (#1348)', () => {
 
   afterEach(() => {
     delete process.env.BUILTIN_MODEL_DISCOVERY;
+    delete process.env.LIVE_MODEL_DISCOVERY;
     globalThis.fetch = realFetch;
     vi.restoreAllMocks();
   });
