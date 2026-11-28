@@ -10,6 +10,8 @@ import {
   resetBuiltinDiscoveryThrottle,
   runBuiltinModelDiscovery,
   triggerBuiltinModelDiscovery,
+  liveDiscoveryEnabled,
+  liveDiscoveryPlatforms,
 } from '../../services/builtin-model-discovery.js';
 import { applyCatalog } from '../../services/catalog-sync.js';
 import { recordCatalogModelTombstone, isCatalogManagedModel } from '../../services/model-state.js';
@@ -25,6 +27,9 @@ type AnyCatalog = Parameters<typeof applyCatalog>[1];
 const realFetch = globalThis.fetch;
 const ORIGINAL_MODE = process.env.BUILTIN_MODEL_DISCOVERY;
 const ORIGINAL_PATTERNS = process.env.CUSTOM_MODEL_SYNC_FREE_PATTERNS;
+// Fork note: these cases assert UPSTREAM gating behavior, so they pin the
+// fork's live discovery off; fork behavior has its own coverage below.
+const ORIGINAL_LIVE = process.env.LIVE_MODEL_DISCOVERY;
 
 function catalogModel(platform: string, modelId: string, enabled = true): AnyCatalog['models'][number] {
   return {
@@ -83,6 +88,7 @@ describe('built-in model discovery (#1348)', () => {
   beforeEach(() => {
     process.env.ENCRYPTION_KEY = '0'.repeat(64);
     process.env.BUILTIN_MODEL_DISCOVERY = 'auto';
+    process.env.LIVE_MODEL_DISCOVERY = 'off';
     delete process.env.CUSTOM_MODEL_SYNC_FREE_PATTERNS;
     initDb(':memory:');
     resetBuiltinDiscoveryThrottle();
@@ -91,6 +97,8 @@ describe('built-in model discovery (#1348)', () => {
   afterEach(() => {
     globalThis.fetch = realFetch;
     vi.restoreAllMocks();
+    if (ORIGINAL_LIVE === undefined) delete process.env.LIVE_MODEL_DISCOVERY;
+    else process.env.LIVE_MODEL_DISCOVERY = ORIGINAL_LIVE;
     if (ORIGINAL_MODE === undefined) delete process.env.BUILTIN_MODEL_DISCOVERY;
     else process.env.BUILTIN_MODEL_DISCOVERY = ORIGINAL_MODE;
     if (ORIGINAL_PATTERNS === undefined) delete process.env.CUSTOM_MODEL_SYNC_FREE_PATTERNS;
@@ -279,6 +287,44 @@ describe('built-in model discovery (#1348)', () => {
       db.prepare("UPDATE models SET enabled = 0 WHERE platform = 'siliconflow'").run();
       applyCatalog(db, catalogOf([...stripCatalogRows(), catalogModel('siliconflow', 'listed')]));
       expect(rows('siliconflow')[0]).toMatchObject({ source: 'catalog', enabled: 0 });
+    });
+  });
+
+  // Fork behavior (freellmapi-live): live discovery asks the operator's own
+  // providers what they serve, bypassing the monthly catalog snapshot.
+  describe('live discovery (fork)', () => {
+    beforeEach(() => {
+      process.env.LIVE_MODEL_DISCOVERY = 'on';
+      delete process.env.BUILTIN_MODEL_DISCOVERY; // fork default resolves to 'auto'
+    });
+
+    it('is on by default and makes catalog-managed platforms eligible', () => {
+      expect(liveDiscoveryEnabled()).toBe(true);
+      expect(builtinDiscoveryMode()).toBe('auto');
+      // groq is catalog-managed upstream; under live discovery it is asked directly.
+      expect(builtinDiscoveryEligibility(getDb(), 'groq').eligible).toBe(true);
+      // google has no OpenAI-compat adapter registered, but a discovery shim.
+      expect(builtinDiscoveryEligibility(getDb(), 'google').eligible).toBe(true);
+    });
+
+    it('follows the operator keys and registers fresh models the same pass', async () => {
+      addKey('groq', 'gsk-test');
+      expect(liveDiscoveryPlatforms(getDb())).toContain('groq');
+      const mock = stubModels(['llama-3.3-70b-versatile', 'brand-new-model-2099']);
+      const result = await runBuiltinModelDiscovery(getDb());
+      expect(String(mock.mock.calls[0]![0])).toBe('https://api.groq.com/openai/v1/models');
+      // llama-3.3-70b-versatile already exists as a bundled catalog row, so
+      // only the genuinely new model is added (INSERT-only, catalog wins).
+      expect(result.added).toBe(1);
+      expect(rows('groq').map(r => r.model_id)).toContain('brand-new-model-2099');
+      expect(rows('groq').find(r => r.model_id === 'brand-new-model-2099')?.source).toBe('discovered');
+    });
+
+    it('LIVE_MODEL_DISCOVERY=off restores upstream gating', () => {
+      process.env.LIVE_MODEL_DISCOVERY = 'off';
+      process.env.BUILTIN_MODEL_DISCOVERY = 'auto';
+      expect(liveDiscoveryEnabled()).toBe(false);
+      expect(builtinDiscoveryEligibility(getDb(), 'groq')).toMatchObject({ eligible: false, reason: 'not_allowlisted' });
     });
   });
 });
